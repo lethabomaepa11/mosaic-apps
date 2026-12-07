@@ -493,9 +493,14 @@ test(`${framework} release reaches GitHub, Neon and Vercel after connecting prov
 test('GitHub delivery refuses to commit into a repository Mosaic did not create', async () => {
   const { organizationId, projectId } = await createProject();
   await connect(organizationId, 'github', { login: 'octo' });
-  providerFetch = (async () => new Response(JSON.stringify({ message: 'name already exists' }), { status: 422 })) as typeof fetch;
+  let providerCalls = 0;
+  providerFetch = (async () => { providerCalls++; return new Response(JSON.stringify({ message: 'name already exists' }), { status: 422 }); }) as typeof fetch;
   try {
     await enqueueJob(db, { projectId, kind: 'generate', metadata: { prompt: 'Track customers' } });
+    await runDue();
+    assert.equal(providerCalls, 0, 'generation with a connected provider must stay in preview');
+    assert.deepEqual((await jobsOf(projectId)).map(({kind}) => kind), ['generate']);
+    assert.equal(await queueLatestDelivery(db, projectId), undefined);
     await runDue();
   } finally {
     providerFetch = baseFetch;
@@ -503,6 +508,26 @@ test('GitHub delivery refuses to commit into a repository Mosaic did not create'
   const deliver = (await jobsOf(projectId)).find((job) => job.kind === 'deliver')!;
   assert.equal(deliver.status, 'failed');
   assert.match(deliver.error ?? '', /already exists/);
+});
+
+test('legacy implicit delivery never calls providers or retries on reconnect', async () => {
+  const { organizationId, projectId } = await createProject();
+  await connect(organizationId, 'vercel');
+  const jobId = await enqueueJob(db, { projectId, kind: 'deliver' });
+  let calls = 0;
+  providerFetch = (async () => { calls++; throw new Error('Unexpected provider call'); }) as typeof fetch;
+  try {
+    await runDue();
+    assert.equal(calls, 0);
+    assert.match((await jobsOf(projectId))[0]?.error ?? '', /needs approval/);
+    await db.query("UPDATE cloud_jobs SET error = $2 WHERE id = $1", [jobId, 'Vercel request failed (401): expired']);
+    const owner = randomUUID();
+    await db.query("INSERT INTO cloud_users (id,email,name,password_hash) VALUES ($1,$2,'Owner','')", [owner, `${owner}@test.example`]);
+    assert.equal(await saveConnection({ organizationId, userId: owner, provider: 'vercel', token: 'replacement', label: 'Vercel', metadata: {}, method: 'oauth' }), false);
+    assert.equal((await jobsOf(projectId))[0]?.status, 'failed');
+  } finally {
+    providerFetch = baseFetch;
+  }
 });
 
 test('legacy builds resume a one-round clarification without asking again', async () => {

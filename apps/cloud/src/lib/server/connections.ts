@@ -38,13 +38,13 @@ export async function saveConnection(input: { organizationId: string; userId: st
         FROM cloud_jobs job JOIN cloud_projects project ON project.id = job.project_id
         WHERE project.organization_id = $1 AND job.status = 'failed'
           AND project.status NOT IN ('deleting', 'delete_failed')
-          AND job.kind IN ('deliver', 'vercel-status') AND (
+          AND job.kind IN ('deliver', 'vercel-status') AND job.metadata->>'deliveryIntent' = 'manual' AND (
             job.error = $2 OR job.error = 'Vercel request failed (403): Not authorized'
             OR job.error LIKE 'Vercel request failed (401):%'
           )
           AND NOT EXISTS (
             SELECT 1 FROM cloud_jobs newer WHERE newer.project_id = job.project_id
-              AND (newer.status IN ('queued', 'running') OR newer.created_at > job.created_at)
+              AND (newer.status IN ('queued', 'running', 'waiting_input') OR (newer.created_at, newer.id) > (job.created_at, job.id))
           )
         ORDER BY job.project_id, job.created_at DESC, job.id DESC
       ), requeued AS (
@@ -52,7 +52,7 @@ export async function saveConnection(input: { organizationId: string; userId: st
           attempts = 0, started_at = NULL, finished_at = NULL, run_after = now()
         FROM recoverable WHERE job.id = recoverable.id RETURNING job.project_id
       )
-      UPDATE cloud_projects project SET status = 'queued', updated_at = now()
+      UPDATE cloud_projects project SET status = 'delivering', updated_at = now()
       FROM requeued WHERE project.id = requeued.project_id RETURNING project.id`,
       [input.organizationId, VERCEL_RECONNECT],
     );

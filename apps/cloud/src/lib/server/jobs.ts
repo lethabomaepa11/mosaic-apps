@@ -44,7 +44,7 @@ export async function queueLatestDelivery(db: Db, projectId: string): Promise<st
   return db.tx(async (tx) => {
     const { rows: [project] } = await tx.query<{ status: string }>('SELECT status FROM cloud_projects WHERE id = $1 FOR UPDATE', [projectId]);
     if (!project || ['deleting', 'delete_failed'].includes(project.status)) return 'This project is being removed.';
-    const active = await tx.query("SELECT 1 FROM cloud_jobs WHERE project_id = $1 AND status IN ('queued', 'running') LIMIT 1", [projectId]);
+    const active = await tx.query("SELECT 1 FROM cloud_jobs WHERE project_id = $1 AND status IN ('queued', 'running', 'waiting_input') LIMIT 1", [projectId]);
     if (active.rows.length) return 'Wait for the current job to finish before delivering.';
     const { rows: [release] } = await tx.query<{ id: string; framework_only: boolean }>(`
       SELECT release.id, EXISTS (SELECT 1 FROM cloud_jobs job WHERE job.project_id = release.project_id
@@ -57,8 +57,8 @@ export async function queueLatestDelivery(db: Db, projectId: string): Promise<st
        WHERE project.id = $1 AND connection.status = 'connected' AND connection.provider IN ('github', 'vercel', 'neon') LIMIT 1`, [projectId],
     );
     if (!connection.rows.length) return 'Connect a provider in Settings before delivering.';
-    await enqueueJob(tx, { projectId, kind: 'deliver', metadata: { releaseId: release.id }, stage: 'Waiting to deliver the latest release' });
-    await tx.query("UPDATE cloud_projects SET status = 'queued', updated_at = now() WHERE id = $1", [projectId]);
+    await enqueueJob(tx, { projectId, kind: 'deliver', metadata: { releaseId: release.id, deliveryIntent: 'manual' }, stage: 'Waiting to deliver the latest release' });
+    await tx.query("UPDATE cloud_projects SET status = 'delivering', updated_at = now() WHERE id = $1", [projectId]);
   });
 }
 
@@ -458,13 +458,7 @@ const generate: JobHandler = async ({ db, job, stage, think, pause, enqueue, req
   }
   await stage('Packaging the release', 90);
   const release = await persistGeneratedRelease(db, { ...releaseInput, custom });
-  const connected = await db.query<{ provider: string }>(
-    `SELECT DISTINCT connection.provider FROM cloud_provider_connections connection JOIN cloud_projects project ON project.organization_id = connection.organization_id
-     WHERE project.id = $1 AND connection.status = 'connected'`, [project.id],
-  );
-  const autoDeliver = connected.rows.length > 0 && !custom;
-  if (autoDeliver) await enqueue('deliver', { releaseId: release.id });
-  await db.query("UPDATE cloud_projects SET status = $2, updated_at = now() WHERE id = $1", [project.id, autoDeliver ? 'delivering' : 'ready']);
+  await db.query("UPDATE cloud_projects SET status = 'ready', updated_at = now() WHERE id = $1", [project.id]);
   await stage(`Release v${release.version} ready`, 100);
 };
 
@@ -541,6 +535,7 @@ async function deploySecrets(db: Db, project: ProjectRow): Promise<{ jwtSecret: 
 }
 
 const deliver: JobHandler = async ({ db, job, stage, think, enqueue }) => {
+  if (job.metadata.deliveryIntent !== 'manual') throw new Error('Delivery needs approval. Use Deliver latest or retry this delivery as an owner or admin.');
   if (job.metadata['queued:vercel-status']) return;
   const project = await loadProject(db, job.project_id);
   const releaseId = String(job.metadata.releaseId);
@@ -602,7 +597,7 @@ const deliver: JobHandler = async ({ db, job, stage, think, enqueue }) => {
       await db.query("UPDATE cloud_jobs SET metadata = metadata || jsonb_build_object('vercelDeploymentId', $2::text) WHERE id = $1", [job.id, deploymentId]);
     }
     await db.query("UPDATE cloud_environments SET status = 'building', updated_at = now() WHERE project_id = $1 AND kind = 'production'", [project.id]);
-    await enqueue('vercel-status', { deploymentId, releaseId, framework }, 10);
+    await enqueue('vercel-status', { deploymentId, releaseId, framework, deliveryIntent: job.metadata.deliveryIntent }, 10);
     await stage('Vercel deployment started', 90);
   } else {
     await db.query("UPDATE cloud_projects SET status = 'ready', updated_at = now() WHERE id = $1", [project.id]);
@@ -610,6 +605,7 @@ const deliver: JobHandler = async ({ db, job, stage, think, enqueue }) => {
 };
 
 const vercelStatus: JobHandler = async ({ db, job, stage, think, requeue }) => {
+  if (job.metadata.deliveryIntent !== 'manual') throw new Error('Delivery needs approval. Use Deliver latest or retry this delivery as an owner or admin.');
   const vercel = await providerToken(db, job.project_id, 'vercel');
   if (!vercel) throw new Error('Vercel was disconnected before the deployment finished.');
   const status = await useVercel(db, vercel, () => vercelDeploymentStatus(vercel.token, String(job.metadata.deploymentId), vercel.metadata.teamId));

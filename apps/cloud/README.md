@@ -34,7 +34,7 @@ and delivers it to the user's own GitHub, Neon and Vercel accounts.
    (`templates/fullstack`, bundled at build time by `template.ts`): one SvelteKit app
    with the API at `/api` and Studio at `/studio`, the generated entities as entity JSON,
    and an importer that publishes the generated forms/pages on the app's first boot.
-   Download it as `.tar.gz` or let delivery push it.
+   Download it as `.tar.gz`. A release stays in Cloud until an owner or admin chooses **Deliver latest** under **Source & delivery**.
 6. **Delivery** to the *user's own* accounts (`delivery.ts`): Neon provisions the
    database, GitHub gets a private repo and one commit per release, Vercel gets a project
    (root `apps/web`) with per-project secrets, deploys, is polled until ready, and then
