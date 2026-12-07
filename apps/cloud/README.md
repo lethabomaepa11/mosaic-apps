@@ -108,3 +108,21 @@ values in `.env.example`. Built servers refuse local defaults: they need
 `CLOUD_DATABASE_URL` (PostgreSQL), `CLOUD_SESSION_SECRET`, `CLOUD_PROVIDER_SECRET_KEY`
 and `GROQ_API_KEY`. Never change `CLOUD_PROVIDER_SECRET_KEY` once set (stored
 credentials would no longer decrypt). Never commit a real credential or database URL.
+
+### GitHub pull request previews
+
+Use a fresh PostgreSQL database for the Vercel Preview environment. For a
+one-off review environment, scope the values to the PR branch. Do not use
+the production database, copy its data, or reuse its signing and encryption
+secrets.
+
+Set `CLOUD_DATABASE_URL`, a new `CLOUD_SESSION_SECRET`, and a new
+`CLOUD_PROVIDER_SECRET_KEY` as Preview secrets in Vercel. Sign up with a test
+account on the preview; production accounts do not exist in a fresh database.
+To test app generation, add a test AI key in Settings or configure an
+environment-specific `GROQ_API_KEY` or `GEMINI_FALLBACK_API_KEY`. Do not connect
+production delivery providers to the preview.
+
+Environment variable changes take effect on the next GitHub-triggered preview
+build. Verify `/api/health` returns `ok: true` and `database: pg`, then smoke
+test sign-up and app creation. A green deployment alone does not check either.
