@@ -86,6 +86,34 @@ export async function queueFrameworkUpgrade(db: Db, projectId: string): Promise<
   });
 }
 
+export function isDeliveryJob(kind: string): boolean {
+  return kind === 'deliver' || kind === 'vercel-status';
+}
+
+// Older rows may have been marked failed even though their release was saved.
+export const projectStatusSql = `CASE WHEN project.status = 'failed'
+  AND EXISTS (SELECT 1 FROM cloud_releases release WHERE release.project_id = project.id AND release.status = 'ready')
+  AND (SELECT job.status = 'failed' AND job.kind IN ('deliver', 'vercel-status') FROM cloud_jobs job WHERE job.project_id = project.id ORDER BY job.created_at DESC, job.id DESC LIMIT 1)
+  THEN 'ready' ELSE project.status END`;
+
+async function recordProjectJobFailure(db: Db, projectId: string, kind: string, onlyIfIdle = false): Promise<void> {
+  if (kind === 'upgrade') return;
+  const delivery = isDeliveryJob(kind);
+  await db.query(`UPDATE cloud_projects project SET status = CASE
+      WHEN $3::boolean AND EXISTS (SELECT 1 FROM cloud_releases release WHERE release.project_id = project.id AND release.status = 'ready') THEN 'ready'
+      ELSE $2 END, updated_at = now()
+    WHERE project.id = $1 AND (NOT $4::boolean OR NOT EXISTS (SELECT 1 FROM cloud_jobs job
+      WHERE job.project_id = project.id AND job.status IN ('queued', 'running', 'waiting_input')))`,
+    [projectId, kind === 'delete' ? 'delete_failed' : 'failed', delivery, onlyIfIdle]);
+  if (delivery) {
+    // A failed update must not hide the URL of the last successful deployment.
+    await db.query(`UPDATE cloud_environments SET status = CASE WHEN url IS NULL THEN 'failed' ELSE 'ready' END, updated_at = now()
+      WHERE project_id = $1 AND kind = 'production' AND (NOT $2::boolean OR NOT EXISTS (
+        SELECT 1 FROM cloud_jobs job WHERE job.project_id = $1 AND job.status IN ('queued', 'running', 'waiting_input')))`,
+      [projectId, onlyIfIdle]);
+  }
+}
+
 /** Locks the workspace before claiming so two workers cannot run jobs in it at once. */
 const runnableProject = `(job.kind = 'delete' OR (
     project.status NOT IN ('deleting', 'delete_failed')
@@ -103,10 +131,9 @@ export async function claimJob(db: Db): Promise<ClaimedJob | undefined> {
        RETURNING project_id, status, kind`,
     [MAX_ATTEMPTS],
   );
-  const failed = expired.rows.filter((job) => job.status === 'failed' && job.kind !== 'upgrade').map((job) => job.project_id);
-  if (failed.length) await db.query(`UPDATE cloud_projects project SET status = CASE WHEN status = 'deleting' THEN 'delete_failed' ELSE 'failed' END, updated_at = now()
-    WHERE project.id = ANY($1::uuid[]) AND NOT EXISTS (SELECT 1 FROM cloud_jobs job
-      WHERE job.project_id = project.id AND job.status IN ('queued', 'running', 'waiting_input'))`, [failed]);
+  for (const job of expired.rows) {
+    if (job.status === 'failed') await recordProjectJobFailure(db, job.project_id, job.kind, true);
+  }
   return db.tx(async (tx) => {
     const { rows: [workspace] } = await tx.query<{ id: string }>(
       `SELECT workspace.id FROM cloud_organizations workspace
@@ -191,7 +218,7 @@ export async function runJob(store: Db, job: ClaimedJob, handlers: Record<string
     console.error(`Job ${job.id} (${job.kind}) failed`, cause);
     await db.tx(async (tx) => {
       await tx.query("UPDATE cloud_jobs SET status = 'failed', error = $2, finished_at = now(), lease_id = NULL, lease_expires_at = NULL, log = log || jsonb_build_array(jsonb_build_object('at', now(), 'message', $2::text)) WHERE id = $1", [job.id, message]);
-      if (job.kind !== 'upgrade') await tx.query('UPDATE cloud_projects SET status = $2, updated_at = now() WHERE id = $1', [job.project_id, job.kind === 'delete' ? 'delete_failed' : 'failed']);
+      await recordProjectJobFailure(tx, job.project_id, job.kind);
     }).catch((failure) => { if (!(failure instanceof JobLeaseLost)) throw failure; });
   } finally {
     clearInterval(heartbeat);
@@ -606,10 +633,7 @@ const vercelStatus: JobHandler = async ({ db, job, stage, think, requeue }) => {
         if (next && applied.errors.length) throw new Error(applied.errors[0]);
         await think('Verifier', applied.errors.length ? `Live app API update had problems: ${applied.errors[0]}` : 'Published the latest pages and data model to the live app.');
       } catch (cause) {
-        if (next) {
-          await db.query("UPDATE cloud_environments SET status = 'failed', updated_at = now() WHERE project_id = $1 AND kind = 'production'", [job.project_id]);
-          throw cause;
-        }
+        if (next) throw cause;
         await think('Verifier', `Could not update the live app through its API: ${cause instanceof Error ? cause.message : cause}`);
       }
     }
@@ -617,7 +641,6 @@ const vercelStatus: JobHandler = async ({ db, job, stage, think, requeue }) => {
     await db.query("UPDATE cloud_projects SET status = 'ready', updated_at = now() WHERE id = $1", [job.project_id]);
     await stage(`Deployed to ${status.url}`, 100);
   } else if (status.state === 'ERROR' || status.state === 'CANCELED') {
-    await db.query("UPDATE cloud_environments SET status = 'failed', updated_at = now() WHERE project_id = $1 AND kind = 'production'", [job.project_id]);
     throw new Error(`Vercel deployment ${status.state.toLowerCase()}${status.error ? `: ${status.error}` : ''}`);
   } else {
     const polls = Number(job.metadata.polls ?? 0);

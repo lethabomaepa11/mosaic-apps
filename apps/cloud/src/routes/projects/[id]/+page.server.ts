@@ -4,7 +4,7 @@ import { getCloudDb, id, readCloud, transientCloudDbError } from '#lib/server/db
 import { isDaisyTheme } from '#lib/themes';
 import type { ProjectBlueprint } from '#lib/server/groq';
 import type { Answer, BuildFeature } from '#lib/server/agents';
-import { enqueueJob, githubRelease, kickJobs, queueFrameworkUpgrade, queueLatestDelivery } from '#lib/server/jobs';
+import { enqueueJob, githubRelease, kickJobs, projectStatusSql, queueFrameworkUpgrade, queueLatestDelivery } from '#lib/server/jobs';
 import { frameworkVersion } from '#lib/server/template';
 import type { AppFramework } from '#lib/framework';
 import { canManageConnections } from '#lib/server/connections';
@@ -21,7 +21,7 @@ async function projectFor(projectId: string, userId: string) {
     github_repository: string | null; vercel_project_id: string | null; neon_project_id: string | null;
   }>(
     // Explicit columns: this row is sent to the browser, and database_secret must never be.
-    `SELECT project.id, project.organization_id, membership.role, project.name, project.slug, project.prompt, project.status,
+    `SELECT project.id, project.organization_id, membership.role, project.name, project.slug, project.prompt, ${projectStatusSql} AS status,
        project.include_home, project.include_login, project.app_framework, project.ui_system, project.ui_theme,
        project.blueprint, project.planner_model, project.planned_at, project.github_repository,
        project.vercel_project_id, project.neon_project_id,

@@ -1,6 +1,7 @@
 import { fail, redirect } from '@sveltejs/kit';
 import type { Actions, PageServerLoad } from './$types';
 import { getCloudDb } from '#lib/server/db';
+import { projectStatusSql } from '#lib/server/jobs';
 import { createProject, organizationFor, readProjectForm, savePendingProject } from '#lib/server/projects';
 
 // The prompt page is public (like v0/Lovable); projects and connections need an account.
@@ -11,7 +12,7 @@ export const load: PageServerLoad = async ({ locals }) => {
   if (!organization) return { organization: null, projects: [], connections: [] };
   const [projects, connections] = await Promise.all([
     db.query<{ id: string; name: string; slug: string; prompt: string; status: string; updated_at: string }>(
-      'SELECT id, name, slug, prompt, status, updated_at FROM cloud_projects WHERE organization_id = $1 ORDER BY updated_at DESC', [organization.id],
+      `SELECT project.id, project.name, project.slug, project.prompt, ${projectStatusSql} AS status, project.updated_at FROM cloud_projects project WHERE project.organization_id = $1 ORDER BY project.updated_at DESC`, [organization.id],
     ),
     db.query<{ provider: string; status: string; label: string }>(
       'SELECT provider, status, label FROM cloud_provider_connections WHERE organization_id = $1 ORDER BY provider', [organization.id],

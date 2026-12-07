@@ -353,6 +353,22 @@ test('PostgreSQL previews retain edits across runtimes and isolate projects', { 
   }
 });
 
+
+test('a failed Vercel poll preserves a ready release and the previous live URL', async () => {
+  const { projectId } = await createProject();
+  const jobId = await enqueueJob(db, { projectId, kind: 'vercel-status' });
+  await persistReleaseFiles(db, { projectId, jobId, files: [{ path: 'README.md', content: 'Synthetic release' }], framework: 'sveltekit' });
+  await db.query("UPDATE cloud_projects SET status = 'delivering' WHERE id = $1", [projectId]);
+  await db.query("UPDATE cloud_environments SET status = 'building', url = 'https://old.example.test' WHERE project_id = $1", [projectId]);
+  const job = await claimJob(db);
+  assert.equal(job?.id, jobId);
+  await runJob(db, job!, { 'vercel-status': async () => { throw new Error('Vercel build timed out'); } });
+  assert.match((await jobsOf(projectId)).at(-1)?.error ?? '', /timed out/);
+  assert.equal((await db.query<{ status: string }>('SELECT status FROM cloud_projects WHERE id = $1', [projectId])).rows[0]?.status, 'ready');
+  assert.deepEqual((await db.query('SELECT status, url FROM cloud_environments WHERE project_id = $1', [projectId])).rows,
+    [{ status: 'ready', url: 'https://old.example.test' }]);
+});
+
 for (const framework of ['sveltekit', 'nextjs']) {
 test(`${framework} release reaches GitHub, Neon and Vercel after connecting providers`, async () => {
   const { organizationId, projectId } = await createProject(framework);
@@ -372,6 +388,7 @@ test(`${framework} release reaches GitHub, Neon and Vercel after connecting prov
   let expireVercel = framework === 'nextjs';
   const owner = randomUUID();
   if (framework === 'nextjs') {
+    await db.query("INSERT INTO cloud_environments (id, project_id, name, kind, status, url) VALUES ($1, $2, 'Preview', 'preview', 'ready', '/preview/northstar')", [randomUUID(), projectId]);
     await db.query("INSERT INTO cloud_users (id, email, name, password_hash) VALUES ($1, $2, 'Owner', '')", [owner, `${owner}@test.example`]);
     await db.query("INSERT INTO cloud_memberships (organization_id, user_id, role) VALUES ($1, $2, 'owner')", [organizationId, owner]);
   }
@@ -415,6 +432,11 @@ test(`${framework} release reaches GitHub, Neon and Vercel after connecting prov
     await runDue();
     if (framework === 'nextjs') {
       assert.match((await jobsOf(projectId)).at(-1)?.error ?? '', /Reconnect Vercel/);
+      const appState = await db.query<{ status: string }>('SELECT status FROM cloud_projects WHERE id = $1', [projectId]);
+      assert.equal(appState.rows[0]?.status, 'ready', 'the app stays ready when the Vercel credential expires');
+      const previewState = await db.query<{ kind: string; status: string }>('SELECT kind, status FROM cloud_environments WHERE project_id = $1 ORDER BY kind', [projectId]);
+      assert.deepEqual(previewState.rows, [{ kind: 'preview', status: 'ready' }, { kind: 'production', status: 'failed' }]);
+      assert.equal((await db.query("SELECT 1 FROM cloud_releases WHERE project_id = $1 AND status = 'ready'", [projectId])).rows.length, 1);
       const connection = await db.query<{ status: string }>("SELECT status FROM cloud_provider_connections WHERE organization_id = $1 AND provider = 'vercel'", [organizationId]);
       assert.equal(connection.rows[0]?.status, 'reconnect_required');
       assert.equal(await deploymentCredentials(projectId, owner), undefined);
