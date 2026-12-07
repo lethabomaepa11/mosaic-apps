@@ -144,7 +144,7 @@ const kebab = (value: string) => snake(value).replaceAll('_', '-');
  * Deterministic repairs for mistakes models make constantly, applied before validation so
  * they never cost an AI round (the free tier allows roughly one spec generation a minute).
  */
-export function autoRepair(input: AppSpec): { spec: AppSpec; repairs: string[] } {
+export function autoRepair(input: AppSpec, options: { ensureHome?: boolean } = {}): { spec: AppSpec; repairs: string[] } {
   const spec: AppSpec = structuredClone(input);
   const repairs: string[] = [];
   const renamedEntities = new Map<string, string>();
@@ -253,13 +253,43 @@ export function autoRepair(input: AppSpec): { spec: AppSpec; repairs: string[] }
   spec.pages = spec.pages.filter((page) => !(page.kind === 'list' && !names.has(page.entity)) && !reservedPageRoute(page.route));
   const routes = new Set<string>();
   for (const page of spec.pages) { while (routes.has(page.route)) page.route = `${page.route}-2`; routes.add(page.route); }
+  const slugs = new Set(spec.pages.map((page) => page.slug));
+  if (options.ensureHome) {
+    // The runtime reserves "home" as the identity of its seeded root page.
+    slugs.add('home');
+    for (const page of spec.pages.filter((page) => page.route !== '/' && page.slug === 'home')) {
+      let slug = page.route.slice(1).replaceAll('/', '-') || 'workspace';
+      while (slugs.has(slug)) slug += '-page';
+      slugs.add(slug);
+      page.slug = slug;
+      repairs.push(`Reserved the home page identifier; renamed ${page.route} to ${slug}`);
+    }
+  }
   for (const entity of spec.entities) {
     if (spec.pages.some((page) => page.kind === 'list' && page.entity === entity.name)) continue;
     let route = `/${kebab(entity.labelPlural || entity.name)}`;
     while (routes.has(route)) route = `${route}-list`;
     routes.add(route);
-    spec.pages.push({ slug: route.slice(1), title: entity.labelPlural || entity.label, route, kind: 'list', entity: entity.name, description: `Manage ${(entity.labelPlural || entity.label).toLowerCase()}`, access: 'authenticated', inMenu: !spec.pages.some((page) => page.kind === 'workflow'), icon: entity.icon });
+    const alreadyListed = spec.pages.some((page) => page.inMenu && page.access === 'authenticated'
+      && !page.roles?.some((role) => role !== '*')
+      && (page.kind === 'dashboard' || page.kind === 'home')
+      && page.sections?.some((section) => section.kind === 'records' && section.entity === entity.name));
+    let slug = route.slice(1);
+    while (slugs.has(slug)) slug += '-list';
+    slugs.add(slug);
+    spec.pages.push({ slug, title: entity.labelPlural || entity.label, route, kind: 'list', entity: entity.name, description: `Manage ${(entity.labelPlural || entity.label).toLowerCase()}`, access: 'authenticated', inMenu: !alreadyListed && !spec.pages.some((page) => page.kind === 'workflow'), icon: entity.icon });
     repairs.push(`Added a list page for ${entity.label}`);
+  }
+  if (options.ensureHome && spec.entities.length && !spec.pages.some((page) => page.route === '/')) {
+    const protectedEntities = protectedSubmissionEntities(spec);
+    const sections: SpecSection[] = spec.entities.filter((entity) => !protectedEntities.has(entity.name)
+      && (!entity.permissions.read.length || entity.permissions.read.includes('*'))).slice(0, 3)
+      .map((entity) => ({ kind: 'records', title: entity.labelPlural || entity.label, entity: entity.name, body: '' }));
+    spec.pages.unshift({ slug: 'home', route: '/', title: spec.name, description: spec.summary,
+      kind: 'home', access: 'authenticated', entity: '', inMenu: true, icon: 'home',
+      sections: sections.length ? sections : [{ kind: 'spotlight', title: spec.name, entity: '', body: 'Use the menu to open the pages available to your role.' }],
+    });
+    repairs.push('Added a signed-in workspace at the root');
   }
   return { spec, repairs };
 }

@@ -83,7 +83,7 @@ export async function buildApp(
     ...(input.feature && input.current ? preservedDesign(input.current, candidate) : []),
   ];
   for (let round = 1; round <= MAX_FIX_ROUNDS; round++) {
-    const repaired = autoRepair(spec);
+    const repaired = autoRepair(spec, { ensureHome: !input.current });
     spec = repaired.spec;
     if (repaired.repairs.length) await events.think('Verifier', `Auto-fixed ${repaired.repairs.length} small issue${repaired.repairs.length === 1 ? '' : 's'} (${repaired.repairs.slice(0, 2).join('; ')})`);
     let problems = designProblems(spec);
@@ -140,7 +140,7 @@ export async function buildApp(
     else await events.think('Verifier', 'The fix came back empty; keeping the previous design and trying again.');
   }
   // Out of rounds: ship only if the last spec still works, never a broken app.
-  spec = autoRepair(spec).spec;
+  spec = autoRepair(spec, { ensureHome: !input.current }).spec;
   const finalProblems = designProblems(spec);
   if (!finalProblems.length) {
     const app = compileSpec(spec);

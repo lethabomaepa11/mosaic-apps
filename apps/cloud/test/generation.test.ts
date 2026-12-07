@@ -5,7 +5,8 @@ import { generateProjectFiles } from '../src/lib/server/generation';
 import { tarGzip } from '../src/lib/server/archive';
 import { decryptProviderSecret, encryptProviderSecret } from '../src/lib/server/providers';
 import { autoRepair, compileSpec, normalizeSpec, validateSpec } from '../src/lib/server/spec';
-import { verifyApp } from '../src/lib/server/mosaic-runtime';
+import { applyApp, inProcessCaller, loginToken, verifyApp } from '../src/lib/server/mosaic-runtime';
+import { createMosaicServer } from '@mosaic-apps/server';
 import { frameworkGuideContext } from '../src/lib/server/mosaic-knowledge';
 import { frameworkVersion } from '../src/lib/server/template';
 import { loginReturn } from '../src/lib/server/login-return';
@@ -72,6 +73,49 @@ test('the app imports its generated pages and forms on first boot', () => {
   const app = JSON.parse(files.find((file) => file.path === 'apps/web/src/lib/server/mosaic-app.json')!.content);
   assert.deepEqual(app.pages.map((page: { route: string }) => page.route), ['/', '/dashboard', '/equipment', '/employees', '/loans', '/login']);
   assert.ok(files.some((file) => file.path === 'apps/web/src/lib/server/import-generated.ts'));
+});
+
+test('a fresh inventory app without a home publishes its real workspace at the root', async () => {
+  const draft = normalizeSpec({
+    name: 'Office Inventory', summary: 'Track stock and supplies.',
+    entities: [
+      { name: 'supply', label: 'Supply', labelPlural: 'Supplies', fields: [{ name: 'name', required: true }] },
+      { name: 'private_note', label: 'Private note', labelPlural: 'Private notes', permissions: { read: ['admin'] }, fields: [{ name: 'note' }] },
+    ],
+    pages: [{ slug: 'home', route: '/inventory', title: 'Inventory overview', kind: 'dashboard', sections: [
+      { kind: 'records', title: 'Supplies', entity: 'supply' },
+    ] }],
+  });
+  assert.ok(!autoRepair(draft).spec.pages.some((page) => page.route === '/'), 'an existing app keeps its routes');
+  const { spec } = autoRepair(draft, { ensureHome: true });
+  assert.deepEqual(autoRepair(spec, { ensureHome: true }).spec, spec, 'the repair must be idempotent');
+  assert.deepEqual(validateSpec(spec), []);
+  assert.equal(spec.pages.find((page) => page.route === '/inventory')?.slug, 'inventory');
+  assert.equal(spec.pages.find((page) => page.route === '/supplies')?.inMenu, false);
+  const explicitHome = autoRepair(equipmentSpec, { ensureHome: true }).spec.pages.find((page) => page.route === '/');
+  assert.deepEqual(explicitHome, equipmentSpec.pages[0], 'keep an explicitly designed home page');
+  const app = compileSpec(spec);
+  const root = app.pages.find((page) => page.route === '/')!;
+  assert.equal(root.settings?.requiresAuth, true);
+  assert.deepEqual(root.root.children?.filter((node) => node.type === 'entityTable').map((node) => node.props?.entity), ['supply']);
+  const server = await createMosaicServer({
+    databaseUrl: 'pglite://memory', auth: { jwtSecret: 'isolated-inventory-regression-credential' },
+    seed: { admin: { email: 'inventory@example.test', password: 'fixture-only-password' }, demo: false },
+  });
+  try {
+    const token = await loginToken(inProcessCaller(server, ''), 'inventory@example.test', 'fixture-only-password');
+    const call = inProcessCaller(server, token);
+    assert.deepEqual((await applyApp(call, app, { allowDestructive: false })).errors, []);
+    const pages = await call('GET', '/api/pages?published=true');
+    assert.equal(pages.status, 200);
+    const home = pages.body.data.filter((page: { route: string }) => page.route === '/');
+    assert.equal(home.length, 1);
+    assert.equal(home[0].name, 'Office Inventory');
+    assert.equal(home[0].settings.requiresAuth, true);
+    assert.doesNotMatch(JSON.stringify(home[0]), /Build this page in Mosaic Studio/);
+  } finally {
+    await server.close();
+  }
 });
 
 test('a managed leave submission generates backend code and an OpenAPI contract from the same form', async () => {
