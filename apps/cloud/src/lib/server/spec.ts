@@ -387,9 +387,18 @@ export function validateSpec(spec: AppSpec): string[] {
     for (const field of selectable) {
       const ref = entity.fields.find((item) => item.name === field && item.type === 'ref');
       const catalog = ref && spec.entities.find((item) => item.name === ref.refEntity);
-      if (!catalog || protectedEntities.has(catalog.name) || managedNames.has(field)
-        || !submissionCanReadCatalog(entity, catalog)) {
-        issues.push(`${entity.name}.${field}: a selectable link needs a separate directory with explicit read access for every submitting role. Keep patient, owner and tenant links server-managed.`);
+      const at = `${entity.name}.${field}`;
+      const requirement = 'a selectable link needs a separate directory with explicit read access for every submitting role.';
+      if (!catalog) {
+        issues.push(`${at}: ${requirement} Set this field to a reference to an existing entity, or remove it from submission.selectable.`);
+      } else if (managedNames.has(field)) {
+        issues.push(`${at}: ${requirement} This field is already server-managed; remove it from submission.selectable and keep its managed mapping.`);
+      } else if (protectedEntities.has(catalog.name)) {
+        issues.push(`${at}: ${requirement} "${catalog.name}" contains protected records and cannot be a lookup. For an internal follow-up, use an authenticated staff-only flow rather than a managed submission that lists these records. For a public or self-service flow, derive private links on the server; use a distinct non-sensitive directory only for legitimate choices. Do not broaden "${catalog.name}" permissions.`);
+      } else if (!submissionCanReadCatalog(entity, catalog)) {
+        const submit = entity.permissions.create;
+        const read = catalog.permissions.read;
+        issues.push(`${at}: ${requirement} "${catalog.name}" read roles: ${read.join(', ') || '(not specified)'}. "${entity.name}" submit roles: ${submit.join(', ') || '(not specified)'}. Specify the intended submitter roles and give only those roles read access to the non-sensitive directory, or remove the lookup if they should not browse it.`);
       }
     }
     for (const field of entity.fields) {

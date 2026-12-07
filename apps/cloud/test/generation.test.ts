@@ -169,7 +169,18 @@ test('clinic submissions resolve the patient by email and accept a visible provi
   submission.managed = submission.managed.filter((field) => field.field !== 'patient');
   assert.deepEqual(validateSpec(autoRepair(spec).spec), []);
   spec.entities[1]!.permissions.read = ['admin'];
-  assert.match(validateSpec(spec).join('\n'), /appointment\.provider: a selectable link needs a separate directory/);
+  const roleError = validateSpec(spec).join('\n');
+  assert.match(roleError, /appointment\.provider: a selectable link needs a separate directory/);
+  assert.match(roleError, /"provider" read roles: admin\. "appointment" submit roles: viewer\./);
+  assert.deepEqual(autoRepair(spec).spec.entities[1]!.permissions.read, ['admin']);
+
+  spec.entities.push({ ...spec.entities[2]!, name: 'reminder', fields: [
+    { ...spec.entities[2]!.fields.find((field) => field.name === 'provider')!, name: 'appointment', refEntity: 'appointment' },
+  ], submission: { managed: [], selectable: ['appointment'] } });
+  const protectedError = validateSpec(spec).find((issue) => issue.startsWith('reminder.appointment:'));
+  assert.match(protectedError ?? '', /"appointment" contains protected records and cannot be a lookup/);
+  assert.match(protectedError ?? '', /Do not broaden "appointment" permissions/);
+  spec.entities.pop();
   spec.entities[2]!.submission!.selectable = [];
   assert.match(validateSpec(spec).join('\n'), /appointment\.provider: choose a server-managed profile link/);
 });
