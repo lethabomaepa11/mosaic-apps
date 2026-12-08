@@ -46,9 +46,12 @@
   let iframeUrl = $derived(`${previewBase}${previewView === 'app' ? '' : `/${previewView}`}`);
   let waitingJob = $derived(data.jobs.find((job) => job.status === 'waiting_input'));
   let busy = $derived(!waitingJob && data.jobs.some((job) => ['queued', 'running'].includes(job.status)));
+  let latestOutcome = $derived(data.jobs.find((job) => job.status === 'failed' || job.status === 'completed'));
   let activeJob = $derived(data.jobs.find((job) => job.status === 'running')
-    ?? (busy ? data.jobs.findLast((job) => job.status === 'queued') : data.jobs.find((job) => job.status === 'failed')));
+    ?? (busy ? data.jobs.findLast((job) => job.status === 'queued') : latestOutcome?.status === 'failed' ? latestOutcome : undefined));
   let hasPreview = $derived(Boolean(data.releases.length || data.generation?.completed));
+  let deliveryFailed = $derived(hasPreview && activeJob?.status === 'failed'
+    && (activeJob.kind === 'deliver' || activeJob.kind === 'vercel-status'));
   const agentTone: Record<string, string> = { Planner: 'bg-info/15 text-info', Developer: 'bg-primary/15 text-primary', Verifier: 'bg-success/15 text-success', Reviewer: 'bg-warning/15 text-warning' };
   let composer = $state<HTMLTextAreaElement>();
   // Chips build one combined answer in the composer; "Decide for me" sends straight away.
@@ -159,8 +162,11 @@
               {/each}
             </ol>
           {:else}<p class="mb-0 mt-2 text-xs muted">{activeJob.stage ?? 'Waiting to start…'}</p>{/if}
-          {#if activeJob.status === 'failed'}
-            <form method="POST" action="?/retry" use:enhance class="mt-3"><input type="hidden" name="jobId" value={activeJob.id} /><button class="btn btn-sm btn-outline" type="submit"><RotateCw size={14} /> Try again</button></form>
+          {#if deliveryFailed}
+            <p class="mt-2 text-xs muted">Your app is ready. The preview and release are still available.</p>
+          {/if}
+          {#if activeJob.status === 'failed' && (!deliveryFailed || ['owner', 'admin'].includes(data.project.role))}
+            <form method="POST" action="?/retry" use:enhance class="mt-3"><input type="hidden" name="jobId" value={activeJob.id} /><button class="btn btn-sm btn-outline" type="submit"><RotateCw size={14} /> {deliveryFailed ? 'Retry delivery' : 'Try again'}</button></form>
           {/if}
         </div>
       {/if}

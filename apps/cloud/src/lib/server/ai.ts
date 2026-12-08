@@ -23,6 +23,7 @@ const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 const sharedCooldowns = new Map<string, { until: number; limited: boolean }>();
 const groqInFlight = new Map<string, number>();
 const groqFallbacks = ['openai/gpt-oss-20b', 'openai/gpt-oss-120b'];
+const geminiFallback = 'gemini-3.1-flash-lite';
 const groqUrl = 'https://api.groq.com/openai/v1/chat/completions';
 const geminiUrl = 'https://generativelanguage.googleapis.com/v1beta/models';
 
@@ -74,7 +75,7 @@ export async function aiJson<T>(input: AiRequest & { config?: AiConfig }): Promi
   if (config.provider === 'gemini') {
     if (!config.apiKey) throw new AiError('Add your Gemini key in Settings → AI.');
     const preferred = aiModel(config);
-    const fallback = preferred === 'gemini-3.1-flash-lite' ? AI_PROVIDERS.gemini.defaultModel : 'gemini-3.1-flash-lite';
+    const fallback = preferred === geminiFallback ? AI_PROVIDERS.gemini.defaultModel : geminiFallback;
     let failure: AiError | undefined;
     let transient = false;
     for (const model of [preferred, fallback]) {
@@ -144,14 +145,18 @@ async function sharedJson<T>(input: AiRequest, config: AiConfig, groqOnly = fals
   const geminiKey = groqOnly ? undefined : process.env.GEMINI_FALLBACK_API_KEY?.trim();
   const active = (model: string) => groqInFlight.get(model) ?? 0;
   const groq = groqKey ? [...new Set([aiModel(config), ...groqFallbacks])].sort((a, b) => active(a) - active(b)) : [];
-  const gemini = AI_PROVIDERS.gemini.defaultModel;
-  const models = [...groq, ...(geminiKey ? [gemini] : [])];
-  if (!models.length) throw new AiError('Shared AI is unavailable. Add a provider key in Settings → AI.');
-  const ready = (model: string) => (sharedCooldowns.get(model)?.until ?? 0) <= Date.now();
-  for (const model of models) {
-    if (!ready(model)) continue;
-    const signal = AbortSignal.timeout(45_000);
-    const usesGemini = model === gemini && Boolean(geminiKey);
+  const candidates = [
+    ...groq.map((model) => ({ model, provider: 'groq' as const })),
+    ...(geminiKey ? [AI_PROVIDERS.gemini.defaultModel, geminiFallback].map((model) => ({ model, provider: 'gemini' as const })) : []),
+  ];
+  const cooldownKey = ({ provider, model }: typeof candidates[number]) => `${provider}:${model}`;
+  if (!candidates.length) throw new AiError('Shared AI is unavailable. Add a provider key in Settings → AI.');
+  for (const candidate of candidates) {
+    const { model, provider } = candidate;
+    const key = cooldownKey(candidate);
+    if ((sharedCooldowns.get(key)?.until ?? 0) > Date.now()) continue;
+    const usesGemini = provider === 'gemini';
+    const signal = AbortSignal.timeout(usesGemini ? 20_000 : 45_000);
     if (!usesGemini) groqInFlight.set(model, active(model) + 1);
     let reply: AiReply<T>;
     try {
@@ -162,7 +167,7 @@ async function sharedJson<T>(input: AiRequest, config: AiConfig, groqOnly = fals
         ...(groqFallbacks.includes(model) ? { reasoning_effort: 'low' } : {}),
       }, model, signal);
     } catch {
-      sharedCooldowns.set(model, { until: Date.now() + 5_000, limited: false });
+      sharedCooldowns.set(key, { until: Date.now() + 5_000, limited: false });
       continue;
     } finally {
       if (!usesGemini) groqInFlight.set(model, active(model) - 1);
@@ -174,10 +179,10 @@ async function sharedJson<T>(input: AiRequest, config: AiConfig, groqOnly = fals
     const { response } = reply;
     const limited = response.status === 429;
     const wait = parseWait(response.headers.get('retry-after')) ?? parseWait(response.headers.get('x-ratelimit-reset-tokens'));
-    sharedCooldowns.set(model, { until: Date.now() + (limited ? (wait ?? 10_000) + 250 : response.status === 401 || response.status === 403 ? 60_000 : 5_000), limited });
+    sharedCooldowns.set(key, { until: Date.now() + (limited ? (wait ?? 10_000) + 250 : response.status === 401 || response.status === 403 ? 60_000 : 5_000), limited });
     await response.body?.cancel().catch(() => {});
   }
-  const cooldowns = models.map((model) => sharedCooldowns.get(model));
+  const cooldowns = candidates.map((candidate) => sharedCooldowns.get(cooldownKey(candidate)));
   if (cooldowns.every((item) => item?.limited)) {
     throw rateLimitError('mosaic', Math.max(1, Math.min(...cooldowns.map((item) => item!.until)) - Date.now()));
   }

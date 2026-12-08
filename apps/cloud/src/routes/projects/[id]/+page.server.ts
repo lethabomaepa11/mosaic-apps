@@ -4,7 +4,7 @@ import { getCloudDb, id, readCloud, transientCloudDbError } from '#lib/server/db
 import { isDaisyTheme } from '#lib/themes';
 import type { ProjectBlueprint } from '#lib/server/groq';
 import type { Answer, BuildFeature } from '#lib/server/agents';
-import { enqueueJob, githubRelease, kickJobs, queueFrameworkUpgrade, queueLatestDelivery } from '#lib/server/jobs';
+import { enqueueJob, githubRelease, kickJobs, projectStatusSql, queueFrameworkUpgrade, queueLatestDelivery } from '#lib/server/jobs';
 import { frameworkVersion } from '#lib/server/template';
 import type { AppFramework } from '#lib/framework';
 import { canManageConnections } from '#lib/server/connections';
@@ -21,7 +21,7 @@ async function projectFor(projectId: string, userId: string) {
     github_repository: string | null; vercel_project_id: string | null; neon_project_id: string | null;
   }>(
     // Explicit columns: this row is sent to the browser, and database_secret must never be.
-    `SELECT project.id, project.organization_id, membership.role, project.name, project.slug, project.prompt, project.status,
+    `SELECT project.id, project.organization_id, membership.role, project.name, project.slug, project.prompt, ${projectStatusSql} AS status,
        project.include_home, project.include_login, project.app_framework, project.ui_system, project.ui_theme,
        project.blueprint, project.planner_model, project.planned_at, project.github_repository,
        project.vercel_project_id, project.neon_project_id,
@@ -181,15 +181,20 @@ export const actions: Actions = {
       const { rows: [current] } = await tx.query<{ status: string }>('SELECT status FROM cloud_projects WHERE id = $1 FOR UPDATE', [project.id]);
       const { rows: [job] } = await tx.query<{ kind: string }>("SELECT kind FROM cloud_jobs WHERE id = $1 AND project_id = $2 AND status = 'failed'", [jobId, project.id]);
       if (!job || !current) return 404;
-      if (['delete', 'upgrade'].includes(job.kind) && !canManageConnections(project.role)) return 403;
+      if (['delete', 'upgrade', 'deliver', 'vercel-status'].includes(job.kind) && !canManageConnections(project.role)) return 403;
       if (current.status === 'deleting' || (removing(current.status) && job.kind !== 'delete')) return 409;
-      if (job.kind === 'upgrade' && (await tx.query("SELECT 1 FROM cloud_jobs WHERE project_id = $1 AND status IN ('queued', 'running', 'waiting_input') LIMIT 1", [project.id])).rows.length) return 409;
+      const delivery = job.kind === 'deliver' || job.kind === 'vercel-status';
+      if ((delivery || job.kind === 'upgrade') && (await tx.query("SELECT 1 FROM cloud_jobs WHERE project_id = $1 AND status IN ('queued', 'running', 'waiting_input') LIMIT 1", [project.id])).rows.length) return 409;
+      if (delivery && (await tx.query(`SELECT 1 FROM cloud_jobs newer JOIN cloud_jobs failed ON failed.id = $2
+        WHERE newer.project_id = $1 AND (newer.created_at, newer.id) > (failed.created_at, failed.id) LIMIT 1`, [project.id, jobId])).rows.length) return 410;
       await tx.query(`UPDATE cloud_jobs SET status = 'queued', attempts = 0, error = NULL, finished_at = NULL, run_after = now(), stage = 'Queued for retry',
-        metadata = CASE WHEN kind = 'delete' THEN metadata || jsonb_build_object('userId', $2::text) ELSE metadata END WHERE id = $1`, [jobId, locals.user!.id]);
-      if (job.kind !== 'upgrade') await tx.query('UPDATE cloud_projects SET status = $2, updated_at = now() WHERE id = $1', [project.id, job.kind === 'delete' ? 'deleting' : 'queued']);
+        metadata = CASE WHEN kind = 'delete' THEN metadata || jsonb_build_object('userId', $2::text)
+          WHEN kind IN ('deliver', 'vercel-status') THEN metadata || jsonb_build_object('deliveryIntent', 'manual')
+          ELSE metadata END WHERE id = $1`, [jobId, locals.user!.id]);
+      if (job.kind !== 'upgrade') await tx.query('UPDATE cloud_projects SET status = $2, updated_at = now() WHERE id = $1', [project.id, job.kind === 'delete' ? 'deleting' : delivery ? 'delivering' : 'queued']);
       return 200;
     });
-    if (result !== 200) return fail(result, { message: result === 403 ? 'A workspace owner or admin must retry this job.' : result === 409 ? 'The current project job must finish first.' : 'That job cannot be retried.' });
+    if (result !== 200) return fail(result, { message: result === 403 ? 'A workspace owner or admin must retry this job.' : result === 409 ? 'The current project job must finish first.' : result === 410 ? 'That delivery is outdated. Use Deliver latest in Source & delivery.' : 'That job cannot be retried.' });
     kickJobs();
     return { queued: true };
   },
