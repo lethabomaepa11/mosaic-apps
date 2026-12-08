@@ -5,7 +5,7 @@ import { validateLifecycleActions, type LifecycleActionDef, type EntityDef } fro
 import { ident, type Db } from '../db/driver.js';
 import { listEntities } from '../entities/registry.js';
 import { canAccessEntity } from './rbac.js';
-import type { AuthEnv } from './auth.js';
+import type { AuthEnv, AuthUser } from './auth.js';
 import { fail, HttpError, ok, readJson } from './http.js';
 
 export interface LifecycleConfig {
@@ -24,6 +24,19 @@ function receiptId(parts: string[]): string {
   return [hex.slice(0, 8), hex.slice(8, 12), '8' + hex.slice(13, 16), 'a' + hex.slice(17, 20), hex.slice(20, 32)].join('-');
 }
 
+/** Lock identity and effective global grants until the write and audit commit. */
+async function currentActor(tx: Db, id: string): Promise<AuthUser> {
+  const { rows: [account] } = await tx.query<Pick<AuthUser, 'id' | 'email' | 'name' | 'roles'>>(
+    'SELECT id, email, name, roles FROM mosaic_users WHERE id = $1 AND NOT disabled FOR SHARE', [id],
+  );
+  if (!account) throw new HttpError(401, 'Authentication required', 'UNAUTHENTICATED');
+  // Only existing role rows count; deleting a role must also invalidate its name on a user.
+  const { rows: grants } = await tx.query<{ name: string; permissions: string[] }>(
+    'SELECT name, permissions FROM mosaic_roles WHERE name = ANY($1::text[]) ORDER BY name FOR SHARE', [account.roles],
+  );
+  return { ...account, roles: grants.map((g) => g.name), permissions: [...new Set(grants.flatMap((g) => g.permissions))] };
+}
+
 export async function prepareLifecycle(db: Db, config: LifecycleConfig) {
   const { tenantEntity, resolveMembership } = config;
   const actions = structuredClone(config.actions);
@@ -36,8 +49,8 @@ export async function prepareLifecycle(db: Db, config: LifecycleConfig) {
   const entities = new Set([tenantEntity, ...actions.map((def) => def.entity)]);
   const app = new Hono<AuthEnv>();
   app.post('/:action/:record', async (c) => {
-    const user = c.get('user');
-    if (!user) return fail(c, 401, 'Authentication required', 'UNAUTHENTICATED');
+    const actorId = c.get('user')?.id;
+    if (!actorId) return fail(c, 401, 'Authentication required', 'UNAUTHENTICATED');
     const action = byId.get(c.req.param('action'));
     const record = c.req.param('record').toLowerCase();
     if (!action || !uuid.test(record)) return fail(c, 404, 'Action or record not found', 'NOT_FOUND');
@@ -51,6 +64,8 @@ export async function prepareLifecycle(db: Db, config: LifecycleConfig) {
     }
     const requestId = input.requestId.toLowerCase();
     const result = await db.tx(async (tx) => {
+      // Middleware establishes identity only; never authorize a write using its pre-transaction snapshot.
+      const user = await currentActor(tx, actorId);
       const membership = await resolveMembership(tx, user.id);
       if (!membership || !uuid.test(membership.tenantId) || !action.roles.some((role) => membership.roles.includes(role))) {
         throw new HttpError(403, 'Workflow role required', 'FORBIDDEN');

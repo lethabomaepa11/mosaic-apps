@@ -1,6 +1,7 @@
 import { after, before, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -44,10 +45,12 @@ before(async () => {
   await applyPlan(srv.db);
   await srv.db.query('INSERT INTO org(id,name) VALUES ($1,$3),($2,$4)', [primary, secondary, 'North', 'South']);
   await srv.db.query('CREATE TABLE test_memberships (user_id uuid PRIMARY KEY, tenant_id uuid NOT NULL, roles text[] NOT NULL)');
+  // Two different authorization paths: a named role and an explicit entity grant.
+  await srv.db.query("INSERT INTO mosaic_roles(name,permissions) VALUES ('operator','{}'),('delegate',ARRAY['entity:request:update'])");
   const hash = hashPassword(password);
   for (const [name, role, tenant, reviewer] of [
     ['primary', 'operator', primary, true], ['secondary', 'operator', secondary, true],
-    ['denied', 'operator', primary, false], ['noentity', 'viewer', primary, true], ['nomember', 'operator', null, false],
+    ['grantonly', 'delegate', primary, true], ['denied', 'operator', primary, false], ['noentity', 'viewer', primary, true], ['nomember', 'operator', null, false],
   ] as const) {
     const id = randomUUID(), email = name + '@example.test';
     await srv.db.query('INSERT INTO mosaic_users(id,name,email,password_hash,roles) VALUES ($1,$2,$3,$4,$5)', [id, name, email, hash, [role]]);
@@ -132,3 +135,47 @@ test('replaying after a membership is revoked is denied, not a second write', as
     await srv.db.query('UPDATE test_memberships SET roles=$1 WHERE user_id=$2', [['reviewer'], user.id]);
   }
 });
+
+test('PostgreSQL serializes a workflow against concurrent account and global role revocation',
+  { skip: !(process.env.GITHUB_ACTIONS === 'true' && process.env.MOSAIC_WORKFLOW_TEST_PG === '1'), timeout: 60000 },
+  async () => {
+    // Each revoker holds the actual authorization row. Ordinary middleware reads the old
+    // committed snapshot; the action must wait for the revoker and authorize using the new one.
+    const scenarios = [
+      { actor: 'primary', status: 401, change: "UPDATE mosaic_users SET disabled=true WHERE email='primary@example.test'",
+        restore: "UPDATE mosaic_users SET disabled=false WHERE email='primary@example.test'" },
+      { actor: 'primary', status: 403, change: "UPDATE mosaic_users SET roles='{}' WHERE email='primary@example.test'",
+        restore: "UPDATE mosaic_users SET roles=ARRAY['operator'] WHERE email='primary@example.test'" },
+      { actor: 'grantonly', status: 403, change: "UPDATE mosaic_roles SET permissions='{}' WHERE name='delegate'",
+        restore: "UPDATE mosaic_roles SET permissions=ARRAY['entity:request:update'] WHERE name='delegate'" },
+    ];
+    for (const scenario of scenarios) {
+      const id = await seed();
+      // Establish that this actor can act without the revocation.
+      assert.equal((await transition(await seed(), 'approve', scenario.actor)).status, 200);
+      let request: Promise<Response> | undefined;
+      try {
+        await srv.db.tx(async (revoker) => {
+          await revoker.query(scenario.change);
+          let settled = false;
+          request = Promise.resolve(transition(id, 'approve', scenario.actor)).then((res) => { settled = true; return res; });
+          let waiting = false;
+          for (const deadline = Date.now() + 10000; Date.now() < deadline && !settled; ) {
+            await revoker.query('SELECT pg_stat_clear_snapshot()');
+            const { rows: [check] } = await revoker.query<{ waiting: boolean }>(
+              `SELECT EXISTS (SELECT 1 FROM pg_stat_activity w WHERE w.datname = current_database()
+               AND pg_backend_pid() = ANY(pg_blocking_pids(w.pid))) AS waiting`,
+            );
+            if (check?.waiting) { waiting = true; break; }
+            await delay(20);
+          }
+          assert.ok(waiting, 'request must wait for the current authorization row');
+        }); // commit the revocation, allowing the action to recheck
+        assert.equal((await request!).status, scenario.status);
+        assert.deepEqual(await outcome(id), { state: 'pending', audit: [] });
+      } finally {
+        await request;
+        await srv.db.query(scenario.restore);
+      }
+    }
+  });
