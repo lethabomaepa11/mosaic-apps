@@ -50,6 +50,8 @@
   let activeJob = $derived(data.jobs.find((job) => job.status === 'running')
     ?? (busy ? data.jobs.findLast((job) => job.status === 'queued') : latestOutcome?.status === 'failed' ? latestOutcome : undefined));
   let hasPreview = $derived(Boolean(data.releases.length || data.generation?.completed));
+  let canManageJobs = $derived(['owner', 'admin'].includes(data.project.role));
+  const canRetryJob = (kind: string, status: string, canManage: boolean) => status === 'failed' && (canManage || !['delete', 'upgrade', 'deliver', 'vercel-status'].includes(kind));
   let deliveryFailed = $derived(hasPreview && activeJob?.status === 'failed'
     && (activeJob.kind === 'deliver' || activeJob.kind === 'vercel-status'));
   const agentTone: Record<string, string> = { Planner: 'bg-info/15 text-info', Developer: 'bg-primary/15 text-primary', Verifier: 'bg-success/15 text-success', Reviewer: 'bg-warning/15 text-warning' };
@@ -146,8 +148,8 @@
         <div class={`rounded-xl border p-3.5 text-sm ${activeJob.status === 'failed' ? 'border-error/30 bg-error/5' : 'border-base-300 bg-base-100'}`}>
           <div class="flex items-center gap-2 font-medium">
             {#if activeJob.status === 'failed'}<CircleAlert size={15} class="text-error" />{:else}<LoaderCircle size={15} class="animate-spin text-primary" />{/if}
-            {jobTitle[activeJob.kind] ?? activeJob.kind}
-            <span class="ml-auto text-xs font-normal muted">{activeJob.progress}%</span>
+            {deliveryFailed ? 'Delivery could not finish' : jobTitle[activeJob.kind] ?? activeJob.kind}
+            {#if activeJob.status !== 'failed'}<span class="ml-auto text-xs font-normal muted">{activeJob.progress}%</span>{/if}
           </div>
           {#if activeJob.status !== 'failed'}<progress class="progress progress-primary mt-2.5 h-1.5 w-full" value={activeJob.progress} max="100"></progress>{/if}
           {#if activeJob.log.length}
@@ -165,7 +167,7 @@
           {#if deliveryFailed}
             <p class="mt-2 text-xs muted">Your app is ready. The preview and release are still available.</p>
           {/if}
-          {#if activeJob.status === 'failed' && (!deliveryFailed || ['owner', 'admin'].includes(data.project.role))}
+          {#if canRetryJob(activeJob.kind, activeJob.status, canManageJobs)}
             <form method="POST" action="?/retry" use:enhance class="mt-3"><input type="hidden" name="jobId" value={activeJob.id} /><button class="btn btn-sm btn-outline" type="submit"><RotateCw size={14} /> {deliveryFailed ? 'Retry delivery' : 'Try again'}</button></form>
           {/if}
         </div>
@@ -221,7 +223,7 @@
               {#key `${iframeUrl}#${data.generation?.completed ?? 0}#${data.releases[0]?.version ?? 0}#${data.project.ui_theme}#${reloads}`}<iframe class="absolute inset-0 h-full w-full" src={iframeUrl} title={`${data.project.name} preview`}></iframe>{/key}
             {:else}
               {#if activeJob?.status === 'failed'}
-                <div class="absolute inset-0 grid place-items-center p-8 text-center"><div class="max-w-sm"><div class="mx-auto mb-4 grid size-12 place-items-center rounded-2xl bg-error/10 text-error"><CircleAlert size={22} /></div><p class="mb-1 font-medium">The build stopped</p><p class="mb-4 text-sm muted">{activeJob.error}</p><form method="POST" action="?/retry" use:enhance><input type="hidden" name="jobId" value={activeJob.id} /><button class="btn btn-primary btn-sm" type="submit"><RotateCw size={14} /> Try again</button></form></div></div>
+                <div class="absolute inset-0 grid place-items-center p-8 text-center"><div class="max-w-sm"><div class="mx-auto mb-4 grid size-12 place-items-center rounded-2xl bg-error/10 text-error"><CircleAlert size={22} /></div><p class="mb-1 font-medium">The build stopped</p><p class="mb-4 text-sm muted">{activeJob.error}</p>{#if canRetryJob(activeJob.kind, activeJob.status, canManageJobs)}<form method="POST" action="?/retry" use:enhance><input type="hidden" name="jobId" value={activeJob.id} /><button class="btn btn-primary btn-sm" type="submit"><RotateCw size={14} /> Try again</button></form>{/if}</div></div>
               {:else if waitingJob}
                 <div class="absolute inset-0 grid place-items-center p-8 text-center"><p class="text-sm muted">Answer in Chat to continue planning your app.</p></div>
               {:else}
@@ -329,7 +331,7 @@
           <div class="surface overflow-hidden">
             <h3 class="border-b border-base-300 px-4 py-3 text-sm font-semibold">Activity</h3>
             {#if data.jobs.length}
-              <ul class="divide-y divide-base-300">{#each data.jobs as job}<li class="px-4 py-3 text-sm"><div class="flex items-center justify-between gap-3"><span class="flex items-center gap-2"><span class={`status-dot ${tone(job.status)}`}></span>{jobTitle[job.kind] ?? job.kind}</span><span class="text-xs muted">{new Date(job.created_at).toLocaleString()}</span></div><p class={`mb-0 mt-1 text-xs ${job.error ? 'text-error' : 'muted'}`}>{job.error ?? job.stage}</p>{#if job.status === 'failed'}<form method="POST" action="?/retry" use:enhance class="mt-2"><input type="hidden" name="jobId" value={job.id} /><button class="btn btn-outline btn-xs" type="submit">Retry</button></form>{/if}{#if job.log.length}<details class="mt-1.5"><summary class="cursor-pointer text-xs muted">Log</summary><ol class="mt-1 space-y-0.5 font-mono text-[11px] muted">{#each job.log as entry}<li>{new Date(entry.at).toLocaleTimeString()} · {entry.message}</li>{/each}</ol></details>{/if}</li>{/each}</ul>
+              <ul class="divide-y divide-base-300">{#each data.jobs as job}<li class="px-4 py-3 text-sm"><div class="flex items-center justify-between gap-3"><span class="flex items-center gap-2"><span class={`status-dot ${tone(job.status)}`}></span>{jobTitle[job.kind] ?? job.kind}</span><span class="text-xs muted">{new Date(job.created_at).toLocaleString()}</span></div><p class={`mb-0 mt-1 text-xs ${job.error ? 'text-error' : 'muted'}`}>{job.error ?? job.stage}</p>{#if canRetryJob(job.kind, job.status, canManageJobs)}<form method="POST" action="?/retry" use:enhance class="mt-2"><input type="hidden" name="jobId" value={job.id} /><button class="btn btn-outline btn-xs" type="submit">Retry</button></form>{/if}{#if job.log.length}<details class="mt-1.5"><summary class="cursor-pointer text-xs muted">Log</summary><ol class="mt-1 space-y-0.5 font-mono text-[11px] muted">{#each job.log as entry}<li>{new Date(entry.at).toLocaleTimeString()} · {entry.message}</li>{/each}</ol></details>{/if}</li>{/each}</ul>
             {:else}<p class="mb-0 p-4 text-sm muted">No activity yet.</p>{/if}
           </div>
         </div>
