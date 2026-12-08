@@ -12,6 +12,7 @@ import { authRoutes } from './modules/auth-routes.js';
 import { oauthRoutes, type OAuthOptions } from './modules/oauth.js';
 import { notificationOptions, notificationRoutes, type NotificationOptions } from './modules/notifications.js';
 import { crudRoutes } from './crud/router.js';
+import type { LifecycleConfig } from './modules/lifecycle.js';
 import { entityAdminRoutes } from './modules/entity-admin.js';
 import { artifactRoutes } from './modules/artifacts.js';
 import { navRoutes, settingsRoutes, themeRoutes } from './modules/settings.js';
@@ -56,6 +57,8 @@ export interface MosaicServerConfig {
   notifications?: NotificationOptions | false;
   /** Package/project endpoints mounted under `/api/extensions`. */
   endpoints?: MosaicEndpointRegistration[];
+  /** Opt-in server-guarded workflow records, unavailable through unscoped generic CRUD. */
+  lifecycle?: LifecycleConfig;
   /** `true` seeds default admin + demo data; or pass explicit options */
   seed?: SeedOptions | boolean;
   log?: boolean;
@@ -76,6 +79,7 @@ const DEFAULT_SEED: SeedOptions = {
 
 export async function createMosaicServer(config: MosaicServerConfig): Promise<MosaicServer> {
   validateEndpointRegistrations(config.endpoints);
+  if (config.lifecycle && config.auth?.enabled === false) throw new Error('Lifecycle actions require authentication');
   const db = isPgliteUrl(config.databaseUrl)
     ? await createPgliteDriver(config.databaseUrl)
     : createPgDriver(config.databaseUrl, {
@@ -153,7 +157,14 @@ export async function createMosaicServer(config: MosaicServerConfig): Promise<Mo
     github: { clientId: process.env.MOSAIC_GITHUB_CLIENT_ID ?? '', clientSecret: process.env.MOSAIC_GITHUB_CLIENT_SECRET ?? '' },
   } : undefined)));
   app.route('/api/entities', entityAdminRoutes(db));
-  app.route('/api/entities', crudRoutes({ db, authEnabled }));
+  const lifecycleConfig = config.lifecycle;
+  const lifecycle = lifecycleConfig ? await import('./modules/lifecycle.js')
+    .then(({ prepareLifecycle }) => prepareLifecycle(db, lifecycleConfig)).catch(async (err) => {
+    await db.close();
+    throw err;
+  }) : undefined;
+  if (lifecycle) app.route('/api/lifecycle', lifecycle.app);
+  app.route('/api/entities', crudRoutes({ db, authEnabled, managedEntities: lifecycle?.entities }));
   app.route('/api/forms', artifactRoutes({ db, kind: 'form', managePerm: 'forms:manage' }));
   app.route('/api/pages', artifactRoutes({ db, kind: 'page', managePerm: 'pages:manage' }));
   app.route('/api/settings', settingsRoutes(db));
