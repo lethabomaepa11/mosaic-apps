@@ -62,6 +62,13 @@ jobs:
           TEST_CLOUD_QUEUE_DATABASE_URL: postgres://mosaic:mosaic@127.0.0.1:5432/mosaic_cloud_queue_test
           TEST_CLOUD_PREVIEW_DATABASE_URL: postgres://mosaic:mosaic@127.0.0.1:5432/mosaic_cloud_preview_test
 
+      - name: Test workflow transactions with PostgreSQL
+        run: |
+          docker exec ${{ job.services.postgres.id }} createdb -U mosaic mosaic_workflow_test
+          node --import tsx --test packages/server/src/modules/lifecycle.test.ts
+        env:
+          MOSAIC_WORKFLOW_TEST_PG: '1'
+
       - name: Check package lifecycles
         run: npm run release:check
 

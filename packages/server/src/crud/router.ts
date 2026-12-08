@@ -36,6 +36,8 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 export interface CrudDeps {
   db: Db;
   authEnabled: boolean;
+  /** Do not expose workflow-owned records through unscoped CRUD or reference joins. */
+  managedEntities?: ReadonlySet<string>;
   /** Optional definition source for consumers mounting the CRUD router directly. */
   resolveEntity?: (name: string) => EntityDef | undefined;
 }
@@ -65,7 +67,12 @@ export function crudRoutes(deps: CrudDeps): Hono<AuthEnv> {
 
   const entitiesFor = async (name: string, include: string[] = []) => {
     const definitions = deps.resolveEntity ? undefined : await readCrudDefinitions(deps.db, name, include);
-    const resolveEntity = deps.resolveEntity ?? ((entityName: string) => definitions?.get(entityName));
+    const lookup = deps.resolveEntity ?? ((entityName: string) => definitions?.get(entityName));
+    // Enforce at the resolver actually used by SQL joins as well as by the direct route.
+    const resolveEntity = (entityName: string) => {
+      if (deps.managedEntities?.has(entityName)) throw new HttpError(403, 'Use the scoped workflow API', 'WORKFLOW_ONLY');
+      return lookup(entityName);
+    };
     const entity = resolveEntity(name);
     if (!entity) throw new HttpError(404, `Unknown entity "${name}"`, 'UNKNOWN_ENTITY');
     return { entity, resolveEntity };

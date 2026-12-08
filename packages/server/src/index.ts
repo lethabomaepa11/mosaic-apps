@@ -1,6 +1,7 @@
 /** Public entry point for @mosaic-apps/server. */
 
 export { createMosaicApp, createMosaicServer, type MosaicServer, type MosaicServerConfig } from './app.js';
+export type { LifecycleConfig } from './modules/lifecycle.js';
 export { createPgDriver, ident, type Db } from './db/driver.js';
 export { createPgliteDriver, isPgliteUrl } from './db/pglite.js';
 import type { Db as DbType } from './db/driver.js';
